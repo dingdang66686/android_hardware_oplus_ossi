@@ -55,6 +55,38 @@ again after a normal reboot. TWRP was installed separately.
 These checks do not cover fresh builds without previous Android
 outputs.
 
+## Recover inputs for the default Mali graphics profile
+
+With the matching Android intermediates available, the following command can
+rebuild all six files before installing their reference copies. Each rebuild
+must match the hash recorded in the device tree. It uses the same board
+sources and prerequisites as the comparison above.
+
+```bash
+cd "$WORK"
+export OSSI_STOCK="$STOCK"
+bash scripts/ossi-ack/rebuild-hals.sh --from-source
+```
+
+The optional [GPU shim](scripts/ossi-ack/graphics/agate-shim.c) matches
+[the agate source at 94278c41](https://github.com/exerprjkt/android_device_xiaomi_agate/blob/94278c413520be33c777d3174b56258c6b36d5a5/shims/gpud_shim.c).
+The source credits The LineageOS Project and declares Apache-2.0. The shim
+adapts the r49p1 graphics library to the available MediaTek buffer API.
+It does not include the GPU driver. To check the standalone build, choose
+a new path outside these repositories.
+
+```bash
+LOS="$WORK/los/lineage-24"
+bash scripts/ossi-ack/graphics/build-gpud-shim.sh "$LOS" \
+    "$LOS/device/oplus/ossi/inputs.tsv" "$WORK/libgpud_shim.so"
+```
+
+The [device input recovery helper](https://github.com/dingdang66686/android_device_oplus_ossi/blob/lineage-24.0/docs/recovery.md)
+can invoke this shim build directly and collect the six HAL outputs.
+It also uses [the radio symbol list and script](device/rild_compat) to
+regenerate a matching ODM library from an authorized ColorOS dump.
+These tools work offline. They do not modify any Android build rules.
+
 ## Source and licensing notes
 
 Retain the copyright notices and SPDX identifiers associated with each

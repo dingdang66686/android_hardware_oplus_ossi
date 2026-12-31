@@ -16,8 +16,9 @@ declare -A artifacts=(
     [ossi-vibrator]=stock-vib/vibrator
     [tfavib_platform.config]=stock-vib/tfavib_platform.config
 )
-if [[ $# -gt 1 || ( $# -gt 0 && "$1" != --check ) ]]; then
-    echo "Usage: $0 [--check]" >&2
+mode=${1:-}
+if [[ $# -gt 1 || -n $mode && $mode != --check && $mode != --from-source ]]; then
+    echo "Usage: $0 [--check|--from-source]" >&2
     exit 2
 fi
 for tool in awk cc cmp convert nm patch python3 readelf sha256sum unzip xxd; do
@@ -32,13 +33,17 @@ for path in "$board/inputs.tsv" "$board/ack/hal.conf" "$los/out/soong/.intermedi
             "${OSSI_STOCK:-stock_fs}/system_ext/priv-app/SystemUI/SystemUI.apk"; do
     [[ -r "$path" ]] || { echo "Missing assembled workspace input: $path" >&2; exit 1; }
 done
+declare -A hashes
 for name in "${!artifacts[@]}"; do
     key=device/oplus/ossi/ack/ramdisk/$name
     hash=$(awk -F '\t' -v key="$key" '$1 == key {print $4}' "$board/inputs.tsv")
     [[ "$hash" =~ ^[a-f0-9]{64}$ ]] || { echo "Missing unique digest for $key" >&2; exit 1; }
-    echo "$hash  $ref/$name" | sha256sum --check --strict
+    hashes[$name]=$hash
+    if [[ $mode != --from-source ]]; then
+        echo "$hash  $ref/$name" | sha256sum --check --strict
+    fi
 done
-if [[ ${1:-} == --check ]]; then
+if [[ $mode == --check ]]; then
     exit 0
 fi
 bash "$src/graphics/build-composer.sh"
@@ -48,6 +53,9 @@ OSSI_BOARD_THERMAL=board140 bash "$src/thermal/build-hal.sh"
 OSSI_VIB_OUT="$out/stock-vib" python3 -B "$src/audio/stock-vib/build.py"
 for name in "${!artifacts[@]}"; do
     file="$out/${artifacts[$name]}"
-    cmp "$file" "$ref/$name"
+    echo "${hashes[$name]}  $file" | sha256sum --check --strict
+    if [[ $mode != --from-source ]]; then
+        cmp "$file" "$ref/$name"
+    fi
     sha256sum "$file"
 done
