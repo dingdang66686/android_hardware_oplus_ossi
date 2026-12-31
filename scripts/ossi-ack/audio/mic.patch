@@ -1,0 +1,209 @@
+--- a/audio_hw.c
++++ b/audio_hw.c
+@@ -34,6 +34,7 @@
+ #include <system/audio.h>
+ 
+ #include "ossi-eq.h"
++#include "mic-route.h"
+ 
+ #define STUB_DEFAULT_SAMPLE_RATE   48000
+ #define STUB_DEFAULT_AUDIO_FORMAT  AUDIO_FORMAT_PCM_16_BIT
+@@ -46,6 +47,7 @@
+ 
+ struct stub_audio_device {
+     struct audio_hw_device device;
++    bool mic_mute;
+ };
+ 
+ struct stub_stream_out {
+@@ -66,7 +68,10 @@
+ 
+ struct stub_stream_in {
+     struct audio_stream_in stream;
+-    int64_t last_read_time_us;
++    struct stub_audio_device *dev;
++    struct pcm *pcm;
++    pthread_mutex_t lock;
++    size_t settling;
+     uint32_t sample_rate;
+     audio_channel_mask_t channel_mask;
+     audio_format_t format;
+@@ -361,9 +366,7 @@
+ {
+     struct stub_stream_in *in = (struct stub_stream_in *)stream;
+ 
+-    ALOGV("in_set_sample_rate: %u", rate);
+-    in->sample_rate = rate;
+-    return 0;
++    return rate == in->sample_rate ? 0 : -EINVAL;
+ }
+ 
+ static size_t in_get_buffer_size(const struct audio_stream *stream)
+@@ -396,15 +399,21 @@
+ {
+     struct stub_stream_in *in = (struct stub_stream_in *)stream;
+ 
+-    ALOGV("in_set_format: %d", format);
+-    in->format = format;
+-    return 0;
++    return format == in->format ? 0 : -EINVAL;
++}
++
++static void mic_stop(struct stub_stream_in *in)
++{
++    if (in->pcm) pcm_close(in->pcm);
++    in->pcm = NULL;
+ }
+ 
+ static int in_standby(struct audio_stream *stream)
+ {
+     struct stub_stream_in *in = (struct stub_stream_in *)stream;
+-    in->last_read_time_us = 0;
++    pthread_mutex_lock(&in->lock);
++    mic_stop(in);
++    pthread_mutex_unlock(&in->lock);
+     return 0;
+ }
+ 
+@@ -432,34 +441,44 @@
+ static ssize_t in_read(struct audio_stream_in *stream, void* buffer,
+                        size_t bytes)
+ {
+-    ALOGV("in_read: bytes %zu", bytes);
+-
+-    /* XXX: fake timing for audio input */
+     struct stub_stream_in *in = (struct stub_stream_in *)stream;
+-    struct timespec t = { .tv_sec = 0, .tv_nsec = 0 };
+-    clock_gettime(CLOCK_MONOTONIC, &t);
+-    const int64_t now = (t.tv_sec * 1000000000LL + t.tv_nsec) / 1000;
+-
+-    // we do a full sleep when exiting standby.
+-    const bool standby = in->last_read_time_us == 0;
+-    const int64_t elapsed_time_since_last_read = standby ?
+-            0 : now - in->last_read_time_us;
+-    int64_t sleep_time = bytes * 1000000LL / audio_stream_in_frame_size(stream) /
+-            in_get_sample_rate(&stream->common) - elapsed_time_since_last_read;
+-    if (sleep_time > 0) {
+-        usleep(sleep_time);
+-    } else {
+-        sleep_time = 0;
++    const unsigned channels = audio_channel_count_from_in_mask(in->channel_mask);
++    int16_t *out = buffer, data[480 * 2];
++    if (bytes % (channels * sizeof(*out))) return -EINVAL;
++    size_t left = bytes / (channels * sizeof(*out));
++
++    pthread_mutex_lock(&in->lock);
++    if (!in->pcm) {
++        struct pcm_config cfg = { .rate = 48000, .channels = 2, .format = PCM_FORMAT_S16_LE,
++                                  .period_size = 480, .period_count = 4 };
++        in->pcm = pcm_open(1, 0, PCM_IN, &cfg);
++        if (!in->pcm || !pcm_is_ready(in->pcm)) goto fail;
++        if (ossi_mic_route(channels == 2)) goto fail;
++        /* Suppress the measured DCC start transient without changing capture timing. */
++        in->settling = 15 * cfg.period_size;
++        ALOGI("ossi-mic opened 48k channels=%u", channels);
+     }
+-    in->last_read_time_us = now + sleep_time;
+-    // last_read_time_us is an approximation of when the (simulated) alsa
+-    // buffer is drained by the read, and is empty.
+-    //
+-    // On the subsequent in_read(), we measure the elapsed time spent in
+-    // the recording thread. This is subtracted from the sleep estimate based on frames,
+-    // thereby accounting for fill in the alsa buffer during the interim.
+-    memset(buffer, 0, bytes);
++    while (left) {
++        size_t n = left < 480 ? left : 480;
++        if (pcm_read(in->pcm, data, n * 4)) goto fail;
++        size_t quiet = in->settling < n ? in->settling : n;
++        in->settling -= quiet;
++        memset(data, 0, quiet * 4);
++        if (channels == 2) memcpy(out, data, n * 4);
++        else for (size_t i = 0; i < n; i++) out[i] = data[2*i];
++        out += n * channels;
++        left -= n;
++    }
++    if (__atomic_load_n(&in->dev->mic_mute, __ATOMIC_ACQUIRE)) memset(buffer, 0, bytes);
++    pthread_mutex_unlock(&in->lock);
+     return bytes;
++fail:
++    ALOGE("ossi-mic failed: %s", in->pcm ? pcm_get_error(in->pcm) : "route/open");
++    mic_stop(in);
++    pthread_mutex_unlock(&in->lock);
++    memset(buffer, 0, bytes);
++    usleep(20000);
++    return -EIO;
+ }
+ 
+ static uint32_t in_get_input_frames_lost(struct audio_stream_in *stream)
+@@ -612,14 +631,16 @@
+ 
+ static int adev_set_mic_mute(struct audio_hw_device *dev, bool state)
+ {
+-    ALOGV("adev_set_mic_mute: %d",state);
+-    return -ENOSYS;
++    struct stub_audio_device *adev = (struct stub_audio_device *)dev;
++    __atomic_store_n(&adev->mic_mute, state, __ATOMIC_RELEASE);
++    return 0;
+ }
+ 
+ static int adev_get_mic_mute(const struct audio_hw_device *dev, bool *state)
+ {
+-    ALOGV("adev_get_mic_mute");
+-    return -ENOSYS;
++    const struct stub_audio_device *adev = (const struct stub_audio_device *)dev;
++    *state = __atomic_load_n(&adev->mic_mute, __ATOMIC_ACQUIRE);
++    return 0;
+ }
+ 
+ static size_t adev_get_input_buffer_size(const struct audio_hw_device *dev,
+@@ -654,6 +675,19 @@
+     ALOGV("adev_open_input_stream...");
+ 
+     *stream_in = NULL;
++    if (devices != AUDIO_DEVICE_IN_BUILTIN_MIC) return -ENODEV;
++    if (source == AUDIO_SOURCE_VOICE_CALL || source == AUDIO_SOURCE_VOICE_UPLINK ||
++        source == AUDIO_SOURCE_VOICE_DOWNLINK) return -ENODEV;
++    if (config->channel_mask == AUDIO_CHANNEL_NONE) config->channel_mask = AUDIO_CHANNEL_IN_MONO;
++    if (!config->sample_rate) config->sample_rate = 48000;
++    if (config->format == AUDIO_FORMAT_DEFAULT) config->format = AUDIO_FORMAT_PCM_16_BIT;
++    if (config->sample_rate != 48000 || config->format != AUDIO_FORMAT_PCM_16_BIT ||
++        (config->channel_mask != AUDIO_CHANNEL_IN_MONO && config->channel_mask != AUDIO_CHANNEL_IN_STEREO)) {
++        config->sample_rate = 48000;
++        config->format = AUDIO_FORMAT_PCM_16_BIT;
++        config->channel_mask = AUDIO_CHANNEL_IN_MONO;
++        return -EINVAL;
++    }
+     struct stub_stream_in *in = (struct stub_stream_in *)calloc(1, sizeof(struct stub_stream_in));
+     if (!in)
+         return -ENOMEM;
+@@ -673,15 +707,11 @@
+     in->stream.set_gain = in_set_gain;
+     in->stream.read = in_read;
+     in->stream.get_input_frames_lost = in_get_input_frames_lost;
++    in->dev = (struct stub_audio_device *)dev;
++    pthread_mutex_init(&in->lock, NULL);
+     in->sample_rate = config->sample_rate;
+-    if (in->sample_rate == 0)
+-        in->sample_rate = STUB_DEFAULT_SAMPLE_RATE;
+     in->channel_mask = config->channel_mask;
+-    if (in->channel_mask == AUDIO_CHANNEL_NONE)
+-        in->channel_mask = STUB_INPUT_DEFAULT_CHANNEL_MASK;
+     in->format = config->format;
+-    if (in->format == AUDIO_FORMAT_DEFAULT)
+-        in->format = STUB_DEFAULT_AUDIO_FORMAT;
+     in->frame_count = samples_per_milliseconds(
+                           STUB_INPUT_BUFFER_MILLISECONDS, in->sample_rate, 1);
+ 
+@@ -695,8 +725,10 @@
+ static void adev_close_input_stream(struct audio_hw_device *dev,
+                                    struct audio_stream_in *in)
+ {
+-    ALOGV("adev_close_input_stream...");
+-    return;
++    struct stub_stream_in *stream = (struct stub_stream_in *)in;
++    in_standby(&in->common);
++    pthread_mutex_destroy(&stream->lock);
++    free(stream);
+ }
+ 
+ static int adev_dump(const audio_hw_device_t *device, int fd)

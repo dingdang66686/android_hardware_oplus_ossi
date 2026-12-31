@@ -1,0 +1,23 @@
+--- audio_hw.c
++++ audio_hw.c
+@@ -675,7 +675,10 @@
+     ALOGV("adev_open_input_stream...");
+ 
+     *stream_in = NULL;
+-    if (devices != AUDIO_DEVICE_IN_BUILTIN_MIC) return -ENODEV;
++    /* Audio policy uses BACK_MIC for CAMCORDER. Both internal ports
++     * route through the MT6359P capture pair on the ossi board. */
++    if (devices != AUDIO_DEVICE_IN_BUILTIN_MIC && devices != AUDIO_DEVICE_IN_BACK_MIC)
++        return -ENODEV;
+     if (source == AUDIO_SOURCE_VOICE_CALL || source == AUDIO_SOURCE_VOICE_UPLINK ||
+         source == AUDIO_SOURCE_VOICE_DOWNLINK) return -ENODEV;
+     if (config->channel_mask == AUDIO_CHANNEL_NONE) config->channel_mask = AUDIO_CHANNEL_IN_MONO;
+@@ -707,6 +710,8 @@
+     in->stream.set_gain = in_set_gain;
+     in->stream.read = in_read;
+     in->stream.get_input_frames_lost = in_get_input_frames_lost;
++    if (source == AUDIO_SOURCE_CAMCORDER)
++        ALOGI("ossi-mic camcorder device=%#x mask=%#x", devices, config->channel_mask);
+     in->dev = (struct stub_audio_device *)dev;
+     pthread_mutex_init(&in->lock, NULL);
+     in->sample_rate = config->sample_rate;

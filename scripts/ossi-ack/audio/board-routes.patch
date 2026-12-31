@@ -1,0 +1,416 @@
+--- audio_hw.c
++++ audio_hw.c
+@@ -21,6 +21,7 @@
+ #include <malloc.h>
+ #include <pthread.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+@@ -53,15 +54,13 @@
+ struct stub_stream_out {
+     struct audio_stream_out stream;
+     pthread_mutex_t lock;
+-    int64_t last_write_time_us;
++    int64_t retry_after_ms;
+     uint32_t sample_rate;
+     audio_channel_mask_t channel_mask;
+     audio_format_t format;
+     size_t frame_count;
+     struct pcm *pcm;
+-    bool primary;
+     bool pcm_logged;
+-    bool failed;
+     audio_devices_t devices;
+     double eq_state[2][12][2];
+ };
+@@ -71,6 +70,7 @@
+     struct stub_audio_device *dev;
+     struct pcm *pcm;
+     pthread_mutex_t lock;
++    audio_devices_t devices;
+     size_t settling;
+     uint32_t sample_rate;
+     audio_channel_mask_t channel_mask;
+@@ -91,8 +91,7 @@
+     struct stub_stream_out *out = (struct stub_stream_out *)stream;
+ 
+     ALOGV("out_set_sample_rate: %d", rate);
+-    out->sample_rate = rate;
+-    return 0;
++    return out->sample_rate == rate ? 0 : -EINVAL;
+ }
+ 
+ static size_t out_get_buffer_size(const struct audio_stream *stream)
+@@ -126,8 +125,7 @@
+     struct stub_stream_out *out = (struct stub_stream_out *)stream;
+ 
+     ALOGV("out_set_format: %d", format);
+-    out->format = format;
+-    return 0;
++    return out->format == format ? 0 : -EINVAL;
+ }
+ 
+ static void out_close_pcm(struct stub_stream_out *out)
+@@ -142,7 +140,7 @@
+ static void out_reset(struct stub_stream_out *out)
+ {
+     out_close_pcm(out);
+-    out->failed = false;
++    out->retry_after_ms = 0;
+ }
+ 
+ static int out_standby(struct audio_stream *stream)
+@@ -151,9 +149,8 @@
+ 
+     ALOGV("out_standby");
+     pthread_mutex_lock(&out->lock);
+-    out_reset(out);
++    out_close_pcm(out);
+     pthread_mutex_unlock(&out->lock);
+-    // out->last_write_time_us = 0; unnecessary as a stale write time has same effect
+     return 0;
+ }
+ 
+@@ -163,35 +160,55 @@
+     return 0;
+ }
+ 
++/* HIDL AudioParameter::addInt serializes input masks as signed decimal. */
++static int route_value(const char *params, audio_devices_t *device)
++{
++    for (const char *p = params; p && *p; ) {
++        const char *next = strchr(p, ';');
++        if (!strncmp(p, "routing=", 8)) {
++            char *end;
++            long long v = strtoll(p + 8, &end, 10);
++            if (end == p + 8 || (*end && *end != ';') || v < INT32_MIN || v > UINT32_MAX)
++                return -EINVAL;
++            *device = (audio_devices_t)(uint32_t)v;
++            return 1;
++        }
++        p = next ? next + 1 : NULL;
++    }
++    return 0;
++}
++
++static char *route_reply(const char *keys, audio_devices_t device)
++{
++    char value[32] = "";
++    if (keys && !strcmp(keys, "routing"))
++        snprintf(value, sizeof(value), "routing=%d", (int32_t)device);
++    return strdup(value);
++}
++
+ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
+ {
+     struct stub_stream_out *out = (struct stub_stream_out *)stream;
+-    const char *p = kvpairs;
++    audio_devices_t device;
++    int ret = route_value(kvpairs, &device);
++    if (ret <= 0) return ret;
+ 
+-    ALOGV("out_set_parameters");
++    /* A2DP and LE use Android's separate bluetooth module. Do not mirror
++     * an unhandled external route on the phone speaker. */
+     pthread_mutex_lock(&out->lock);
+-    while (p && (p = strstr(p, "routing=")) != NULL) {
+-        if (p == kvpairs || p[-1] == ';')
+-            break;
+-        p += 8;
+-    }
+-    if (p) {
+-        char *end;
+-        unsigned long route = strtoul(p + 8, &end, 10);
+-        if (end != p + 8 && (*end == '\0' || *end == ';')) {
+-            out->devices = (audio_devices_t)route;
+-            if (out->devices != AUDIO_DEVICE_OUT_SPEAKER)
+-                out_close_pcm(out);
+-        }
+-    }
++    if (device != out->devices) out_reset(out);
++    out->devices = device == AUDIO_DEVICE_OUT_SPEAKER ? device : AUDIO_DEVICE_NONE;
+     pthread_mutex_unlock(&out->lock);
+-    return 0;
++    return device == AUDIO_DEVICE_NONE || device == AUDIO_DEVICE_OUT_SPEAKER ? 0 : -ENODEV;
+ }
+ 
+-static char * out_get_parameters(const struct audio_stream *stream, const char *keys)
++static char *out_get_parameters(const struct audio_stream *stream, const char *keys)
+ {
+-    ALOGV("out_get_parameters");
+-    return strdup("");
++    struct stub_stream_out *out = (struct stub_stream_out *)stream;
++    pthread_mutex_lock(&out->lock);
++    char *reply = route_reply(keys, out->devices);
++    pthread_mutex_unlock(&out->lock);
++    return reply;
+ }
+ 
+ static uint32_t out_get_latency(const struct audio_stream_out *stream)
+@@ -203,8 +220,8 @@
+ static int out_set_volume(struct audio_stream_out *stream, float left,
+                           float right)
+ {
+-    ALOGV("out_set_volume: Left:%f Right:%f", left, right);
+-    return 0;
++    /* AudioFlinger owns software volume on this PCM path. */
++    return -ENOSYS;
+ }
+ 
+ static inline int16_t out_process_sample(struct stub_stream_out *out,
+@@ -229,100 +246,66 @@
+     return (int16_t)(sign * a);
+ }
+ 
+-static ssize_t out_write(struct audio_stream_out *stream, const void* buffer,
+-                         size_t bytes)
++static int64_t monotonic_ms(void)
+ {
+-    ALOGV("out_write: bytes: %zu", bytes);
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
+ 
++static ssize_t out_write(struct audio_stream_out *stream, const void *buffer, size_t bytes)
++{
+     struct stub_stream_out *out = (struct stub_stream_out *)stream;
++    const size_t width = out->format == AUDIO_FORMAT_PCM_32_BIT ? 4 : 2;
++    size_t done = 0;
++    if (!bytes) return 0;
++    if (!buffer || bytes % (2 * width)) return -EINVAL;
+ 
+     pthread_mutex_lock(&out->lock);
+-    if (out->primary && out->devices == AUDIO_DEVICE_OUT_SPEAKER &&
+-        !out->failed && out->sample_rate == 48000 &&
+-        out->channel_mask == AUDIO_CHANNEL_OUT_STEREO &&
+-        (out->format == AUDIO_FORMAT_PCM_16_BIT ||
+-         out->format == AUDIO_FORMAT_PCM_32_BIT)) {
+-        if (!out->pcm) {
+-            struct pcm_config config;
+-            memset(&config, 0, sizeof(config));
+-            config.channels = 2;
+-            config.rate = 48000;
+-            config.period_size = 1024;
+-            config.period_count = 4;
+-            config.format = PCM_FORMAT_S16_LE;
+-            out->pcm = pcm_open(0, 0, PCM_OUT, &config);
+-            if (!out->pcm || !pcm_is_ready(out->pcm)) {
+-                ALOGE("ossi-audio pcm open failed");
+-                out_close_pcm(out);
+-                out->failed = true;
+-            }
++    if (out->devices != AUDIO_DEVICE_OUT_SPEAKER) {
++        pthread_mutex_unlock(&out->lock);
++        return -ENODEV;
++    }
++
++    if (!out->pcm) {
++        if (monotonic_ms() < out->retry_after_ms) goto backoff;
++        struct pcm_config config = {
++            .channels = 2, .rate = 48000, .period_size = 1024, .period_count = 4,
++            .format = PCM_FORMAT_S16_LE,
++        };
++        out->pcm = pcm_open(0, 0, PCM_OUT, &config);
++        if (!out->pcm || !pcm_is_ready(out->pcm)) goto fail;
++        if (!out->pcm_logged) {
++            ALOGI("ossi-audio stock-eq pcm opened: card=0 device=0 rate=48000 "
++                  "channels=2 format=S16_LE period_size=1024 period_count=4");
++            out->pcm_logged = true;
+         }
+-        if (out->pcm) {
+-            if (!out->pcm_logged) {
+-                ALOGI("ossi-audio stock-eq pcm opened: card=0 device=0 rate=48000 "
+-                      "channels=2 format=S16_LE period_size=1024 period_count=4");
+-                out->pcm_logged = true;
+-            }
+-            const size_t sample_bytes = (out->format == AUDIO_FORMAT_PCM_32_BIT) ?
+-                                        4 : 2;
+-            const size_t sample_count = bytes / sample_bytes;
+-            int16_t tmp[1024];
+-            size_t done = 0;
+-            bool write_failed = false;
+-            while (done < sample_count) {
+-                size_t n = sample_count - done;
+-                if (n > 1024)
+-                    n = 1024;
+-                for (size_t i = 0; i < n; i++) {
+-                    int32_t v;
+-                    if (sample_bytes == 4) {
+-                        v = ((const int32_t *)buffer)[done + i] >> 16;
+-                    } else {
+-                        v = ((const int16_t *)buffer)[done + i];
+-                    }
+-                    tmp[i] = out_process_sample(out, v, (int)((done + i) & 1));
+-                }
+-                if (pcm_write(out->pcm, tmp, n * sizeof(int16_t)) != 0) {
+-                    ALOGE("ossi-audio pcm write failed");
+-                    out_close_pcm(out);
+-                    out->failed = true;
+-                    write_failed = true;
+-                    break;
+-                }
+-                done += n;
+-            }
+-            if (!write_failed) {
+-                pthread_mutex_unlock(&out->lock);
+-                return bytes;
+-            }
++    }
++    while (done < bytes / width) {
++        int16_t tmp[1024];
++        size_t n = bytes / width - done;
++        if (n > 1024) n = 1024;
++        for (size_t i = 0; i < n; i++) {
++            int32_t v = width == 4 ? ((const int32_t *)buffer)[done + i] >> 16 :
++                                     ((const int16_t *)buffer)[done + i];
++            tmp[i] = out_process_sample(out, v, i & 1);
+         }
++        if (pcm_write(out->pcm, tmp, n * sizeof(*tmp))) goto fail;
++        done += n;
+     }
+     pthread_mutex_unlock(&out->lock);
+-
+-    /* XXX: fake timing for audio output */
+-    struct timespec t = { .tv_sec = 0, .tv_nsec = 0 };
+-    clock_gettime(CLOCK_MONOTONIC, &t);
+-    const int64_t now = (t.tv_sec * 1000000000LL + t.tv_nsec) / 1000;
+-    const int64_t elapsed_time_since_last_write = now - out->last_write_time_us;
+-    int64_t sleep_time = bytes * 1000000LL / audio_stream_out_frame_size(stream) /
+-               out_get_sample_rate(&stream->common) - elapsed_time_since_last_write;
+-    if (sleep_time > 0) {
+-        usleep(sleep_time);
+-    } else {
+-        // we don't sleep when we exit standby (this is typical for a real alsa buffer).
+-        sleep_time = 0;
+-    }
+-    out->last_write_time_us = now + sleep_time;
+-    // last_write_time_us is an approximation of when the (simulated) alsa
+-    // buffer is believed completely full. The usleep above waits for more space
+-    // in the buffer, but by the end of the sleep the buffer is considered
+-    // topped-off.
+-    //
+-    // On the subsequent out_write(), we measure the elapsed time spent in
+-    // the mixer. This is subtracted from the sleep estimate based on frames,
+-    // thereby accounting for drain in the alsa buffer during mixing.
+-    // This is a crude approximation; we don't handle underruns precisely.
+     return bytes;
++
++fail:
++    ALOGE("ossi-audio output failed: %s", out->pcm ? pcm_get_error(out->pcm) : "open");
++    out_close_pcm(out);
++    /* Bound reopen attempts even when AudioFlinger immediately enters standby. */
++    out->retry_after_ms = monotonic_ms() + 1000;
++backoff:
++    pthread_mutex_unlock(&out->lock);
++    if (done) return done * width;
++    usleep(STUB_OUTPUT_BUFFER_MILLISECONDS * 1000);
++    return -EIO;
+ }
+ 
+ static int out_get_render_position(const struct audio_stream_out *stream,
+@@ -422,15 +405,32 @@
+     return 0;
+ }
+ 
++static bool onboard_mic(audio_devices_t device)
++{
++    return device == AUDIO_DEVICE_IN_BUILTIN_MIC || device == AUDIO_DEVICE_IN_BACK_MIC;
++}
++
+ static int in_set_parameters(struct audio_stream *stream, const char *kvpairs)
+ {
+-    return 0;
++    struct stub_stream_in *in = (struct stub_stream_in *)stream;
++    audio_devices_t device;
++    int ret = route_value(kvpairs, &device);
++    if (ret <= 0) return ret;
++
++    pthread_mutex_lock(&in->lock);
++    if (!onboard_mic(device)) mic_stop(in);
++    in->devices = onboard_mic(device) ? device : AUDIO_DEVICE_NONE;
++    pthread_mutex_unlock(&in->lock);
++    return device == AUDIO_DEVICE_NONE || onboard_mic(device) ? 0 : -ENODEV;
+ }
+ 
+-static char * in_get_parameters(const struct audio_stream *stream,
+-                                const char *keys)
++static char *in_get_parameters(const struct audio_stream *stream, const char *keys)
+ {
+-    return strdup("");
++    struct stub_stream_in *in = (struct stub_stream_in *)stream;
++    pthread_mutex_lock(&in->lock);
++    char *reply = route_reply(keys, in->devices);
++    pthread_mutex_unlock(&in->lock);
++    return reply;
+ }
+ 
+ static int in_set_gain(struct audio_stream_in *stream, float gain)
+@@ -448,6 +448,11 @@
+     size_t left = bytes / (channels * sizeof(*out));
+ 
+     pthread_mutex_lock(&in->lock);
++    if (!onboard_mic(in->devices)) {
++        pthread_mutex_unlock(&in->lock);
++        memset(buffer, 0, bytes);
++        return -ENODEV;
++    }
+     if (!in->pcm) {
+         struct pcm_config cfg = { .rate = 48000, .channels = 2, .format = PCM_FORMAT_S16_LE,
+                                   .period_size = 480, .period_count = 4 };
+@@ -514,6 +519,20 @@
+     ALOGV("adev_open_output_stream...");
+ 
+     *stream_out = NULL;
++    /* This board has one speaker PCM. Do not let the policy select a
++     * simulated deep-buffer, fast or direct output in place of the mixer. */
++    if (!(flags & AUDIO_OUTPUT_FLAG_PRIMARY) || devices != AUDIO_DEVICE_OUT_SPEAKER)
++        return -ENODEV;
++    if (config->sample_rate == 0) config->sample_rate = 48000;
++    if (config->channel_mask == AUDIO_CHANNEL_NONE) config->channel_mask = AUDIO_CHANNEL_OUT_STEREO;
++    if (config->format == AUDIO_FORMAT_DEFAULT) config->format = AUDIO_FORMAT_PCM_16_BIT;
++    if (config->sample_rate != 48000 || config->channel_mask != AUDIO_CHANNEL_OUT_STEREO ||
++        (config->format != AUDIO_FORMAT_PCM_16_BIT && config->format != AUDIO_FORMAT_PCM_32_BIT)) {
++        config->sample_rate = 48000;
++        config->channel_mask = AUDIO_CHANNEL_OUT_STEREO;
++        config->format = AUDIO_FORMAT_PCM_16_BIT;
++        return -EINVAL;
++    }
+     struct stub_stream_out *out =
+             (struct stub_stream_out *)calloc(1, sizeof(struct stub_stream_out));
+     if (!out)
+@@ -542,15 +561,8 @@
+     out->stream.get_render_position = out_get_render_position;
+     out->stream.get_next_write_timestamp = out_get_next_write_timestamp;
+     out->sample_rate = config->sample_rate;
+-    if (out->sample_rate == 0)
+-        out->sample_rate = STUB_DEFAULT_SAMPLE_RATE;
+     out->channel_mask = config->channel_mask;
+-    if (out->channel_mask == AUDIO_CHANNEL_NONE)
+-        out->channel_mask = STUB_OUTPUT_DEFAULT_CHANNEL_MASK;
+     out->format = config->format;
+-    if (out->format == AUDIO_FORMAT_DEFAULT)
+-        out->format = STUB_DEFAULT_AUDIO_FORMAT;
+-    out->primary = (flags & AUDIO_OUTPUT_FLAG_PRIMARY) != 0;
+     out->devices = devices;
+     out->frame_count = samples_per_milliseconds(
+                            STUB_OUTPUT_BUFFER_MILLISECONDS,
+@@ -677,7 +689,7 @@
+     *stream_in = NULL;
+     /* Audio policy uses BACK_MIC for CAMCORDER. Both internal ports
+      * route through the MT6359P capture pair on the ossi board. */
+-    if (devices != AUDIO_DEVICE_IN_BUILTIN_MIC && devices != AUDIO_DEVICE_IN_BACK_MIC)
++    if (!onboard_mic(devices))
+         return -ENODEV;
+     if (source == AUDIO_SOURCE_VOICE_CALL || source == AUDIO_SOURCE_VOICE_UPLINK ||
+         source == AUDIO_SOURCE_VOICE_DOWNLINK) return -ENODEV;
+@@ -712,6 +724,7 @@
+     in->stream.get_input_frames_lost = in_get_input_frames_lost;
+     if (source == AUDIO_SOURCE_CAMCORDER)
+         ALOGI("ossi-mic camcorder device=%#x mask=%#x", devices, config->channel_mask);
++    in->devices = devices;
+     in->dev = (struct stub_audio_device *)dev;
+     pthread_mutex_init(&in->lock, NULL);
+     in->sample_rate = config->sample_rate;

@@ -1,0 +1,23 @@
+# Build scratch space and generated artifacts
+/tmp/
+/out/
+/prebuilts_extra/
+/stock_fs/
+__pycache__/
+*.py[cod]
+*.o
+*.so
+*.a
+*.bin
+*.ko
+*.apk
+*.jar
+*.img
+*.zip
+*.log
+*.pem
+*.key
+*.pk8
+*.jks
+*.p12
+adbkey*

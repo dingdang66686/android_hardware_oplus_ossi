@@ -1,0 +1,213 @@
+--- a/audio_hw.c
++++ b/audio_hw.c
+@@ -27,6 +27,7 @@
+ #include <unistd.h>
+ 
+ #include <log/log.h>
++#include <tinyalsa/asoundlib.h>
+ 
+ #include <hardware/audio.h>
+ #include <hardware/hardware.h>
+@@ -47,11 +48,18 @@
+ 
+ struct stub_stream_out {
+     struct audio_stream_out stream;
++    pthread_mutex_t lock;
+     int64_t last_write_time_us;
+     uint32_t sample_rate;
+     audio_channel_mask_t channel_mask;
+     audio_format_t format;
+     size_t frame_count;
++    struct pcm *pcm;
++    bool primary;
++    bool pcm_logged;
++    bool failed;
++    audio_devices_t devices;
++    float dc[2];
+ };
+ 
+ struct stub_stream_in {
+@@ -115,9 +123,30 @@
+     return 0;
+ }
+ 
++static void out_close_pcm(struct stub_stream_out *out)
++{
++    if (out->pcm) {
++        pcm_close(out->pcm);
++        out->pcm = NULL;
++    }
++}
++
++static void out_reset(struct stub_stream_out *out)
++{
++    out_close_pcm(out);
++    out->failed = false;
++    out->dc[0] = 0.0f;
++    out->dc[1] = 0.0f;
++}
++
+ static int out_standby(struct audio_stream *stream)
+ {
++    struct stub_stream_out *out = (struct stub_stream_out *)stream;
++
+     ALOGV("out_standby");
++    pthread_mutex_lock(&out->lock);
++    out_reset(out);
++    pthread_mutex_unlock(&out->lock);
+     // out->last_write_time_us = 0; unnecessary as a stale write time has same effect
+     return 0;
+ }
+@@ -130,7 +159,26 @@
+ 
+ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
+ {
++    struct stub_stream_out *out = (struct stub_stream_out *)stream;
++    const char *p = kvpairs;
++
+     ALOGV("out_set_parameters");
++    pthread_mutex_lock(&out->lock);
++    while (p && (p = strstr(p, "routing=")) != NULL) {
++        if (p == kvpairs || p[-1] == ';')
++            break;
++        p += 8;
++    }
++    if (p) {
++        char *end;
++        unsigned long route = strtoul(p + 8, &end, 10);
++        if (end != p + 8 && (*end == '\0' || *end == ';')) {
++            out->devices = (audio_devices_t)route;
++            if (out->devices != AUDIO_DEVICE_OUT_SPEAKER)
++                out_close_pcm(out);
++        }
++    }
++    pthread_mutex_unlock(&out->lock);
+     return 0;
+ }
+ 
+@@ -153,13 +201,91 @@
+     return 0;
+ }
+ 
++static inline int16_t out_process_sample(struct stub_stream_out *out,
++                                         int32_t v, int ch)
++{
++    out->dc[ch] += 0.02f * ((float)v - out->dc[ch]);
++    float x = (float)v - out->dc[ch];
++    float sign = x < 0.0f ? -1.0f : 1.0f;
++    float a = x < 0.0f ? -x : x;
++    if (a > 4096.0f) {
++        float d = a - 4096.0f;
++        a = 4096.0f + d * 2048.0f / (2048.0f + d);
++    }
++    return (int16_t)(sign * a);
++}
++
+ static ssize_t out_write(struct audio_stream_out *stream, const void* buffer,
+                          size_t bytes)
+ {
+     ALOGV("out_write: bytes: %zu", bytes);
+ 
+-    /* XXX: fake timing for audio output */
+     struct stub_stream_out *out = (struct stub_stream_out *)stream;
++
++    pthread_mutex_lock(&out->lock);
++    if (out->primary && out->devices == AUDIO_DEVICE_OUT_SPEAKER &&
++        !out->failed && out->sample_rate == 48000 &&
++        out->channel_mask == AUDIO_CHANNEL_OUT_STEREO &&
++        (out->format == AUDIO_FORMAT_PCM_16_BIT ||
++         out->format == AUDIO_FORMAT_PCM_32_BIT)) {
++        if (!out->pcm) {
++            struct pcm_config config;
++            memset(&config, 0, sizeof(config));
++            config.channels = 2;
++            config.rate = 48000;
++            config.period_size = 1024;
++            config.period_count = 4;
++            config.format = PCM_FORMAT_S16_LE;
++            out->pcm = pcm_open(0, 0, PCM_OUT, &config);
++            if (!out->pcm || !pcm_is_ready(out->pcm)) {
++                ALOGE("ossi-audio pcm open failed");
++                out_close_pcm(out);
++                out->failed = true;
++            }
++        }
++        if (out->pcm) {
++            if (!out->pcm_logged) {
++                ALOGI("ossi-audio pcm opened: card=0 device=0 rate=48000 "
++                      "channels=2 format=S16_LE period_size=1024 period_count=4");
++                out->pcm_logged = true;
++            }
++            const size_t sample_bytes = (out->format == AUDIO_FORMAT_PCM_32_BIT) ?
++                                        4 : 2;
++            const size_t sample_count = bytes / sample_bytes;
++            int16_t tmp[1024];
++            size_t done = 0;
++            bool write_failed = false;
++            while (done < sample_count) {
++                size_t n = sample_count - done;
++                if (n > 1024)
++                    n = 1024;
++                for (size_t i = 0; i < n; i++) {
++                    int32_t v;
++                    if (sample_bytes == 4) {
++                        v = ((const int32_t *)buffer)[done + i] >> 16;
++                    } else {
++                        v = ((const int16_t *)buffer)[done + i];
++                    }
++                    tmp[i] = out_process_sample(out, v, (int)((done + i) & 1));
++                }
++                if (pcm_write(out->pcm, tmp, n * sizeof(int16_t)) != 0) {
++                    ALOGE("ossi-audio pcm write failed");
++                    out_close_pcm(out);
++                    out->failed = true;
++                    write_failed = true;
++                    break;
++                }
++                done += n;
++            }
++            if (!write_failed) {
++                pthread_mutex_unlock(&out->lock);
++                return bytes;
++            }
++        }
++    }
++    pthread_mutex_unlock(&out->lock);
++
++    /* XXX: fake timing for audio output */
+     struct timespec t = { .tv_sec = 0, .tv_nsec = 0 };
+     clock_gettime(CLOCK_MONOTONIC, &t);
+     const int64_t now = (t.tv_sec * 1000000000LL + t.tv_nsec) / 1000;
+@@ -364,6 +490,11 @@
+             (struct stub_stream_out *)calloc(1, sizeof(struct stub_stream_out));
+     if (!out)
+         return -ENOMEM;
++    int err = pthread_mutex_init(&out->lock, NULL);
++    if (err != 0) {
++        free(out);
++        return -err;
++    }
+ 
+     out->stream.common.get_sample_rate = out_get_sample_rate;
+     out->stream.common.set_sample_rate = out_set_sample_rate;
+@@ -391,6 +522,8 @@
+     out->format = config->format;
+     if (out->format == AUDIO_FORMAT_DEFAULT)
+         out->format = STUB_DEFAULT_AUDIO_FORMAT;
++    out->primary = (flags & AUDIO_OUTPUT_FLAG_PRIMARY) != 0;
++    out->devices = devices;
+     out->frame_count = samples_per_milliseconds(
+                            STUB_OUTPUT_BUFFER_MILLISECONDS,
+                            out->sample_rate, 1);
+@@ -405,7 +538,11 @@
+ static void adev_close_output_stream(struct audio_hw_device *dev,
+                                      struct audio_stream_out *stream)
+ {
++    struct stub_stream_out *out = (struct stub_stream_out *)stream;
++
+     ALOGV("adev_close_output_stream...");
++    out_standby(&stream->common);
++    pthread_mutex_destroy(&out->lock);
+     free(stream);
+ }
+ 

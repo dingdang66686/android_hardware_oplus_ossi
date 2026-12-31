@@ -1,0 +1,26 @@
+/*
+ * SPDX-FileCopyrightText: The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// OPPO K9 Pro (ossi) TFA98xx vibrator HAL.
+//
+// OSSI ACK routes PCM 1/14 through the TFA playback and sense paths.
+cc_binary {
+    name: "android.hardware.vibrator-service.ossi",
+    relative_install_path: "hw",
+    vendor: true,
+    srcs: [
+        "TfaPlayer.cpp",
+        "Vibrator.cpp",
+        "main.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.vibrator-V2-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "//vendor/oplus/ossi:libtfavib",
+    ],
+    stl: "libc++",
+}
