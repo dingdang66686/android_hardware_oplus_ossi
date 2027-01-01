@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+
+cc_defaults {
+    name: "ossi_board_defaults",
+    vendor: true,
+    cpp_std: "c++20",
+    cflags: ["-Wall", "-Wno-deprecated-declarations"],
+    local_include_dirs: ["derived"],
+}
+
+cc_library_shared {
+    name: "hwcomposer.mt6893",
+    defaults: ["ossi_board_defaults"],
+    compile_multilib: "64",
+    relative_install_path: "hw",
+    srcs: [
+        "graphics/adapter.cpp",
+        "graphics/composer.c",
+        "graphics/hdr/mapper.cpp",
+    ],
+    cflags: ["-DOSSI_FOD"],
+    header_libs: [
+        "libbase_headers",
+        "libhardware_headers",
+        "libmath_headers",
+        "libnativewindow_headers",
+    ],
+    shared_libs: [
+        "android.hardware.graphics.common-V7-ndk",
+        "android.hardware.graphics.common@1.2",
+        "libbinder_ndk",
+        "libcutils",
+        "libdrm",
+        "libhidlbase",
+        "libhwc2on1adapter",
+        "liblog",
+        "libsync",
+        "libui",
+        "libutils",
+    ],
+}
+
+cc_library_shared {
+    name: "audio.primary.ossi",
+    defaults: ["ossi_board_defaults"],
+    compile_multilib: "32",
+    relative_install_path: "hw",
+    srcs: ["derived/audio_hw.c"],
+    local_include_dirs: ["."],
+    header_libs: ["libhardware_headers"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+        "libm",
+        "libtinyalsa",
+    ],
+    stl: "none",
+    cflags: ["-Wno-unused-parameter"],
+}
+
+cc_library_shared {
+    name: "ossi-sensors",
+    defaults: ["ossi_board_defaults"],
+    compile_multilib: "64",
+    relative_install_path: "egl",
+    srcs: ["sensors/scp-hal/gestures.cpp"],
+    header_libs: [
+        "android.hardware.sensors@2.X-multihal.header",
+        "libhardware_headers",
+    ],
+    shared_libs: [
+        "android.hardware.sensors@1.0",
+        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@2.0-ScopedWakelock",
+        "libdl",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+    ],
+}
+
+cc_binary {
+    name: "android.hardware.thermal@2.0-service.mtk",
+    defaults: ["ossi_board_defaults"],
+    compile_multilib: "64",
+    relative_install_path: "hw",
+    srcs: ["thermal/ossi-thermal.cpp"],
+    shared_libs: [
+        "android.hardware.thermal@1.0",
+        "android.hardware.thermal@2.0",
+        "libhidlbase",
+        "liblog",
+        "libnl",
+        "libutils",
+    ],
+}
+
+cc_library_shared {
+    name: "libgpud_shim",
+    defaults: ["ossi_board_defaults"],
+    compile_multilib: "64",
+    relative_install_path: "egl",
+    srcs: ["graphics/agate-shim.c"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+        "libnativewindow",
+    ],
+    stl: "none",
+}
+
+prebuilt_etc {
+    name: "ossi_tfa_route",
+    device_specific: true,
+    src: "derived/tfavib_platform.config",
+    filename: "tfavib_platform.config",
+}

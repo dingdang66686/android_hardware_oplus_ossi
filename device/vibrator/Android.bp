@@ -7,19 +7,21 @@
 //
 // OSSI ACK routes PCM 1/14 through the TFA playback and sense paths.
 cc_binary {
-    name: "android.hardware.vibrator-service.ossi",
+    name: "vendor.oplus.hardware.vibrator-service",
     relative_install_path: "hw",
-    vendor: true,
+    device_specific: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
     srcs: [
         "TfaPlayer.cpp",
         "Vibrator.cpp",
         "main.cpp",
     ],
     shared_libs: [
-        "android.hardware.vibrator-V2-ndk",
-        "libbase",
+        "android.hardware.vibrator-V2-ndk_platform",
         "libbinder_ndk",
         "liblog",
+        "libm",
         "//vendor/oplus/ossi:libtfavib",
     ],
     stl: "libc++",

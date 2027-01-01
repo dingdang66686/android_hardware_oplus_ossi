@@ -14,7 +14,7 @@
 #ifndef __aligned
 #define __aligned(n) __attribute__((aligned(n)))
 #endif
-#include "../../../../kernel_ossi_mainline/ossi-7.3/modules/hub/core/hf_sensor_io.h"
+#include "hf_sensor_io.h"
 
 namespace android::hardware::sensors::V2_0::implementation {
 using namespace ::android::hardware::sensors::V1_0;
